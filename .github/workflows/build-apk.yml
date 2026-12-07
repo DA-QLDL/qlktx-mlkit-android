@@ -1,30 +1,69 @@
 name: Build QLKTX ML Kit APK
+
 on:
   workflow_dispatch:
   push:
     branches: [main]
+
 jobs:
   apk:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Install Android SDK platform
-        run: yes | sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Use installed Android SDK
+        shell: bash
+        run: |
+          set -e
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-unset}"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          if [ ! -d "$SDK" ]; then
+            echo "Android SDK not found on the runner: $SDK" >&2
+            exit 1
+          fi
+          find "$SDK/cmdline-tools" -maxdepth 3 -name sdkmanager -type f -print || true
+          ls -la "$SDK/platforms" "$SDK/build-tools" 2>/dev/null || true
+
+      - name: Install missing Android SDK components
+        shell: bash
+        run: |
+          set -e
+          SDK="${ANDROID_HOME}"
+          if [ -d "$SDK/platforms/android-35" ] && [ -d "$SDK/build-tools/35.0.0" ]; then
+            echo 'Android SDK platform 35 and build-tools 35.0.0 are already available.'
+            exit 0
+          fi
+          MANAGER="$(find "$SDK/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
+          if [ -z "$MANAGER" ]; then
+            echo 'sdkmanager not found. Check installed Android SDK on runner.' >&2
+            exit 1
+          fi
+          "$MANAGER" --sdk_root="$SDK" --licenses < <(yes) 
+          "$MANAGER" --sdk_root="$SDK" --install 'platforms;android-35' 'build-tools;35.0.0' < <(yes)
+
       - name: Compile debug APK
-        run: gradle --no-daemon :app:assembleDebug
-      - name: Attach debug APK
+        run: gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: QLKTX-MLKit-Android-debug-APK
           path: app/build/outputs/apk/debug/*.apk
-
+          if-no-files-found: error
