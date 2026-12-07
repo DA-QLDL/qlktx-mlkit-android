@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
+import androidx.exifinterface.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -52,6 +53,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_MLKIT = 814;
     private static final int REQUEST_WEB_FILE = 815;
     private static final int REQUEST_CAMERA = 816;
+    private static final int MAX_OCR_SIDE = 1500;
     private static final Pattern ID12 = Pattern.compile("(?<!\\d)(?:\\d[. ]?){12}(?!\\d)");
     private WebView web;
     private TextRecognizer recognizer;
@@ -175,89 +177,119 @@ public final class MainActivity extends Activity {
         readNextImage();
     }
 
+    // P22: Decode once, correct EXIF orientation once, reuse the same scaled bitmap for QR and OCR.
+    // A second OCR orientation is attempted ONLY when a portrait photo contains no ID.
     private void readNextImage() {
         if (imageIndex >= selectedImages.size()) {
-            finishWith("ok", "Đã nhận dạng " + selectedImages.size() + " ảnh."); return;
+            finishWith("ok", "Đã xử lý " + selectedImages.size() + " ảnh."); return;
         }
         final Uri uri = selectedImages.get(imageIndex);
-        final int index = imageIndex;
-        sendProgress(String.format(Locale.US, "Đọc CCCD ảnh %d/%d…", index + 1, selectedImages.size()));
-        try {
-            // InputImage.fromFilePath respects phone camera EXIF rotation metadata.
-            final InputImage original = InputImage.fromFilePath(this, uri);
-            // Fastest path: decode QR locally, no OCR when the CCCD QR is readable.
-            barcodeScanner.process(original).addOnSuccessListener(codes -> {
-                for (Barcode code : codes) {
-                    String value = code.getRawValue();
-                    if (value != null && value.matches("(?s)^\\d{12}\\|.*") && value.split("\\|", -1).length >= 6) {
-                        scannedQR = value;finishWith("ok", "Đã đọc QR CCCD trên điện thoại.");return;
-                    }
+        sendProgress(String.format(Locale.US, "Đang xử lý ảnh %d/%d…", imageIndex + 1, selectedImages.size()));
+        final Bitmap bitmap;
+        try { bitmap = decodeResized(uri); }
+        catch (Exception e) { appendAndNext(""); return; }
+        final InputImage input = InputImage.fromBitmap(bitmap, 0);
+        // Barcode scan first. If a valid VN ID QR is present, OCR is unnecessary.
+        barcodeScanner.process(input).addOnSuccessListener(codes -> {
+            for (Barcode code : codes) {
+                final String value = code.getRawValue();
+                if (value != null && value.matches("(?s)^\\d{12}\\|.*")
+                    && value.split("\\|", -1).length >= 6) {
+                    scannedQR = value;
+                    bitmap.recycle();
+                    finishWith("ok", "Đã đọc QR CCCD ngay trên thiết bị.");
+                    return;
                 }
-                recognizeText(original, uri);
-            }).addOnFailureListener(e -> recognizeText(original, uri));
-        } catch (Exception ex) {
-            readRotated(uri, 90, "", false);
+            }
+            runTextOCR(bitmap);
+        }).addOnFailureListener(e -> runTextOCR(bitmap));
+    }
+
+    private void runTextOCR(Bitmap bitmap) {
+        sendProgress("Đang đọc chữ CCCD bằng ML Kit…");
+        recognizer.process(InputImage.fromBitmap(bitmap, 0))
+            .addOnSuccessListener(result -> {
+                final String raw = result.getText();
+                // Portrait captures can contain a sideways photocopy. Try ONE rotation,
+                // but only if the first OCR has no 12-digit identifier.
+                boolean sideways = bitmap.getHeight() > bitmap.getWidth() * 1.18f;
+                if (!hasId(raw) && sideways) {
+                    runRotatedOCR(bitmap, raw);
+                } else {
+                    bitmap.recycle();
+                    appendAndNext(raw);
+                }
+            })
+            .addOnFailureListener(e -> { bitmap.recycle(); appendAndNext(""); });
+    }
+
+    private boolean hasId(String raw) {
+        return raw != null && ID12.matcher(raw).find();
+    }
+
+    private void runRotatedOCR(Bitmap bitmap, String fallback) {
+        Bitmap rotated = null;
+        try {
+            Matrix matrix = new Matrix(); matrix.postRotate(90);
+            rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+            bitmap.recycle();
+            final Bitmap finalRotated = rotated;
+            sendProgress("Ảnh nằm ngang, đang đọc theo chiều xoay…");
+            recognizer.process(InputImage.fromBitmap(finalRotated, 0))
+                .addOnSuccessListener(result -> {
+                    String output = result.getText();
+                    finalRotated.recycle();
+                    appendAndNext(hasId(output) || output.length() > fallback.length() ? output : fallback);
+                })
+                .addOnFailureListener(e -> {finalRotated.recycle(); appendAndNext(fallback);});
+        } catch (Exception e) {
+            if (rotated != null && !rotated.isRecycled()) rotated.recycle();
+            if (!bitmap.isRecycled()) bitmap.recycle();
+            appendAndNext(fallback);
         }
     }
 
-    private void recognizeText(InputImage original, Uri uri) {
-        recognizer.process(original).addOnSuccessListener(text -> {
-            final String raw = text.getText();
-            if (hasIdAndText(raw) || !shouldTryRotation(raw, uri)) {appendAndNext(raw);return;}
-            readRotated(uri, 90, raw, false);
-        }).addOnFailureListener(e -> readRotated(uri, 90, "", false));
-    }
-
-    private boolean hasIdAndText(String raw) {
-        return raw != null && ID12.matcher(raw).find() && raw.length() > 45;
-    }
-    private boolean shouldTryRotation(String raw, Uri uri) {
-        // Avoid additional costly OCR passes for photos which already contain useful text.
-        if (hasIdAndText(raw)) return false;
-        try {
-            BitmapFactory.Options opts = new BitmapFactory.Options();opts.inJustDecodeBounds = true;
-            try (InputStream in = getContentResolver().openInputStream(uri)) { BitmapFactory.decodeStream(in, null, opts); }
-            return opts.outHeight > opts.outWidth;
-        } catch (Exception ex) { return false; }
-    }
     private Bitmap decodeResized(Uri uri) throws Exception {
-        BitmapFactory.Options opts = new BitmapFactory.Options();opts.inJustDecodeBounds = true;
-        try (InputStream in = getContentResolver().openInputStream(uri)) { BitmapFactory.decodeStream(in, null, opts); }
-        int sample = 1;while (Math.max(opts.outHeight, opts.outWidth)/sample > 2000) sample *= 2;
-        opts = new BitmapFactory.Options();opts.inSampleSize = sample;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
         try (InputStream in = getContentResolver().openInputStream(uri)) {
-            Bitmap b = BitmapFactory.decodeStream(in, null, opts);
-            if (b == null) throw new Exception("Không mở được ảnh");return b;
+            BitmapFactory.decodeStream(in, null, bounds);
         }
-    }
-    private void readRotated(Uri uri, int degrees, String fallbackText, boolean last) {
-        Bitmap original = null, turned = null;
-        try {
-            original = decodeResized(uri);
-            Matrix mat = new Matrix();mat.postRotate(degrees);
-            turned = Bitmap.createBitmap(original, 0, 0, original.getWidth(), original.getHeight(), mat, true);
-            if (turned != original) original.recycle();
-            final Bitmap rotated = turned;
-            recognizer.process(InputImage.fromBitmap(rotated, 0))
-                .addOnSuccessListener(text -> {
-                    String current = text.getText();
-                    rotated.recycle();
-                    if (hasIdAndText(current) || last || current.length() > fallbackText.length()) {
-                        appendAndNext(current);
-                    } else {
-                        readRotated(uri, 270, fallbackText, true);
-                    }
-                }).addOnFailureListener(err -> {
-                    rotated.recycle();
-                    if (last) appendAndNext(fallbackText);
-                    else readRotated(uri, 270, fallbackText, true);
-                });
-        } catch (Exception ex) {
-            if (turned != null && !turned.isRecycled()) turned.recycle();
-            else if (original != null && !original.isRecycled()) original.recycle();
-            appendAndNext(fallbackText);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw new Exception("Ảnh không hợp lệ");
+        int sample = 1;
+        while (Math.max(bounds.outWidth, bounds.outHeight) / sample > MAX_OCR_SIDE * 1.7f) sample *= 2;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        Bitmap decoded;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            decoded = BitmapFactory.decodeStream(in, null, opts);
         }
+        if (decoded == null) throw new Exception("Không đọc được ảnh");
+        int orientation = ExifInterface.ORIENTATION_NORMAL;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            orientation = new ExifInterface(in).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+        } catch (Exception ignored) { }
+        int angle = orientation == ExifInterface.ORIENTATION_ROTATE_90 ? 90
+            : orientation == ExifInterface.ORIENTATION_ROTATE_180 ? 180
+            : orientation == ExifInterface.ORIENTATION_ROTATE_270 ? 270 : 0;
+        if (angle != 0) {
+            Matrix m = new Matrix(); m.postRotate(angle);
+            Bitmap turned = Bitmap.createBitmap(decoded, 0, 0, decoded.getWidth(), decoded.getHeight(), m, true);
+            if (turned != decoded) decoded.recycle();
+            decoded = turned;
+        }
+        int maxSide = Math.max(decoded.getWidth(), decoded.getHeight());
+        if (maxSide > MAX_OCR_SIDE) {
+            float ratio = (float) MAX_OCR_SIDE / maxSide;
+            Bitmap scaled = Bitmap.createScaledBitmap(decoded,
+                Math.max(1, Math.round(decoded.getWidth() * ratio)),
+                Math.max(1, Math.round(decoded.getHeight() * ratio)), true);
+            if (scaled != decoded) decoded.recycle();
+            decoded = scaled;
+        }
+        return decoded;
     }
+
     private void appendAndNext(String recognized) {
         if (recognized != null && !recognized.isEmpty()) gathered.append(recognized).append('\n');
         imageIndex++;readNextImage();
