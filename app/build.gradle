@@ -1,0 +1,27 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'vn.qlktx.mlkit'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'vn.qlktx.mlkit'
+        minSdk 23
+        targetSdk 35
+        versionCode 1
+        versionName '1.0-P21'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // Bundled Latin/Vietnamese model: no OCR API fee or first-use model download.
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
+    implementation 'com.google.mlkit:barcode-scanning:17.3.0'
+    // Origin-allowlisted bridge; never use an unrestricted addJavascriptInterface.
+    implementation 'androidx.webkit:webkit:1.13.0'
+}
