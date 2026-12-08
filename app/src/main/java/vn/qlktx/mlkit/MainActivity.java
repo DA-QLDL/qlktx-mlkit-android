@@ -34,6 +34,7 @@ import com.google.mlkit.vision.barcode.common.Barcode;
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 import com.google.mlkit.vision.text.TextRecognizer;
 import org.json.JSONObject;
+import org.json.JSONArray;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,6 +66,7 @@ public final class MainActivity extends Activity {
     private long scanStart;
     private final List<Uri> selectedImages = new ArrayList<>();
     private final StringBuilder gathered = new StringBuilder();
+    private final List<String> recognizedPages = new ArrayList<>();
     private int imageIndex;
 
     @Override public void onCreate(Bundle savedInstanceState) {
@@ -172,7 +174,7 @@ public final class MainActivity extends Activity {
             }
         } else if (data.getData() != null) selectedImages.add(data.getData());
         if (selectedImages.isEmpty()) { finishWith("cancel", "Không có ảnh."); return; }
-        scanning = true;scanStart = SystemClock.elapsedRealtime();imageIndex = 0;gathered.setLength(0);scannedQR = "";
+        scanning = true;scanStart = SystemClock.elapsedRealtime();imageIndex = 0;gathered.setLength(0);recognizedPages.clear();scannedQR = "";
         sendProgress("ML Kit đang đọc ảnh ngay trên điện thoại…");
         readNextImage();
     }
@@ -213,7 +215,7 @@ public final class MainActivity extends Activity {
                 // Portrait captures can contain a sideways photocopy. Try ONE rotation,
                 // but only if the first OCR has no 12-digit identifier.
                 boolean sideways = bitmap.getHeight() > bitmap.getWidth() * 1.18f;
-                if (!hasId(raw) && sideways) {
+                if (sideways && (!hasId(raw) || !hasCardNameLabel(raw))) {
                     runRotatedOCR(bitmap, raw);
                 } else {
                     bitmap.recycle();
@@ -223,30 +225,54 @@ public final class MainActivity extends Activity {
             .addOnFailureListener(e -> { bitmap.recycle(); appendAndNext(""); });
     }
 
+    private boolean hasCardNameLabel(String raw) {
+        if (raw == null) return false;
+        String s = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFD)
+            .replaceAll("\\p{M}", "").toUpperCase(Locale.ROOT).replace('Đ','D');
+        return s.contains("FULL NAME") || s.contains("HO VA TEN") || s.contains("CHU DEM VA TEN");
+    }
+
     private boolean hasId(String raw) {
         return raw != null && ID12.matcher(raw).find();
     }
 
+    private int ocrScore(String raw) {
+        if (raw == null) return 0;
+        int score = Math.min(50, raw.length()/15);
+        if (hasId(raw)) score += 90;
+        if (hasCardNameLabel(raw)) score += 65;
+        if (raw.matches("(?s).*\\d{1,2}[/.-]\\d{1,2}[/.-]\\d{4}.*")) score += 20;
+        return score;
+    }
+
     private void runRotatedOCR(Bitmap bitmap, String fallback) {
-        Bitmap rotated = null;
+        // Only photos suspected sideways arrive here. Try both directions and
+        // retain the orientation with the most recognizable identity labels.
+        scanRotation(bitmap, fallback, 90, 0);
+    }
+
+    private void scanRotation(Bitmap original, String best, int angle, int attempt) {
+        Bitmap rotated;
         try {
-            Matrix matrix = new Matrix(); matrix.postRotate(90);
-            rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
-            bitmap.recycle();
-            final Bitmap finalRotated = rotated;
-            sendProgress("Ảnh nằm ngang, đang đọc theo chiều xoay…");
-            recognizer.process(InputImage.fromBitmap(finalRotated, 0))
-                .addOnSuccessListener(result -> {
-                    String output = result.getText();
-                    finalRotated.recycle();
-                    appendAndNext(hasId(output) || output.length() > fallback.length() ? output : fallback);
-                })
-                .addOnFailureListener(e -> {finalRotated.recycle(); appendAndNext(fallback);});
-        } catch (Exception e) {
-            if (rotated != null && !rotated.isRecycled()) rotated.recycle();
-            if (!bitmap.isRecycled()) bitmap.recycle();
-            appendAndNext(fallback);
+            Matrix m = new Matrix(); m.postRotate(angle);
+            rotated = Bitmap.createBitmap(original, 0, 0, original.getWidth(), original.getHeight(), m, true);
+        } catch (Exception ex) {
+            original.recycle();appendAndNext(best);return;
         }
+        sendProgress("Đang kiểm tra chiều chữ của CCCD…");
+        recognizer.process(InputImage.fromBitmap(rotated,0))
+          .addOnSuccessListener(res -> {
+            String found=res.getText();rotated.recycle();
+            String winner=ocrScore(found)>ocrScore(best)?found:best;
+            if(attempt==0 && !hasCardNameLabel(winner) && original.getHeight()>original.getWidth()*1.18f){
+                scanRotation(original,winner,270,1);
+            }else{original.recycle();appendAndNext(winner);}
+          })
+          .addOnFailureListener(e -> {
+            rotated.recycle();
+            if(attempt==0)scanRotation(original,best,270,1);
+            else{original.recycle();appendAndNext(best);}
+          });
     }
 
     private Bitmap decodeResized(Uri uri) throws Exception {
@@ -291,6 +317,7 @@ public final class MainActivity extends Activity {
     }
 
     private void appendAndNext(String recognized) {
+        recognizedPages.add(recognized == null ? "" : recognized);
         if (recognized != null && !recognized.isEmpty()) gathered.append(recognized).append('\n');
         imageIndex++;readNextImage();
     }
@@ -303,6 +330,8 @@ public final class MainActivity extends Activity {
         try {
             JSONObject event = new JSONObject();event.put("status", status);event.put("message", message);
             event.put("rawText", gathered.toString());event.put("qrPayload", scannedQR);
+            JSONArray pageArray=new JSONArray();for(String p:recognizedPages)pageArray.put(p);
+            event.put("ocrPages",pageArray);
             event.put("durationMs", SystemClock.elapsedRealtime() - scanStart);
             // The WebView receives only the text; images remain in the Android picker memory.
             dispatch("ktx-mlkit-complete", event);
