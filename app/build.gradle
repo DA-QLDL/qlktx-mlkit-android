@@ -18,6 +18,19 @@ android {
     }
 }
 
+// Prevent duplicate Kotlin runtime classes introduced by transitive dependencies:
+// kotlin-stdlib 1.8.22 vs kotlin-stdlib-jdk7/jdk8 1.6.21.
+// Kotlin 1.8+ incorporates the JDK7/JDK8 standard-library implementations.
+configurations.configureEach {
+    resolutionStrategy.eachDependency { details ->
+        if (details.requested.group == 'org.jetbrains.kotlin' &&
+                details.requested.name in ['kotlin-stdlib', 'kotlin-stdlib-jdk7', 'kotlin-stdlib-jdk8']) {
+            details.useVersion '1.8.22'
+            details.because 'Align Kotlin standard library modules to avoid duplicate classes'
+        }
+    }
+}
+
 dependencies {
     // Bundled Latin/Vietnamese model: no OCR API fee or first-use model download.
     implementation 'com.google.mlkit:text-recognition:16.0.1'
