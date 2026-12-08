@@ -2,6 +2,12 @@ package vn.qlktx.mlkit;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.provider.MediaStore;
+import android.content.ClipData;
+import java.io.File;
+import java.io.IOException;
+import androidx.core.content.FileProvider;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -54,6 +60,8 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_MLKIT = 814;
     private static final int REQUEST_WEB_FILE = 815;
     private static final int REQUEST_CAMERA = 816;
+    private static final int REQUEST_CCCD_CAPTURE = 817;
+    private static final int REQUEST_STILL_CAMERA_PERMISSION = 818;
     private static final int MAX_OCR_SIDE = 1500;
     private static final Pattern ID12 = Pattern.compile("(?<!\\d)(?:\\d[. ]?){12}(?!\\d)");
     private WebView web;
@@ -68,6 +76,10 @@ public final class MainActivity extends Activity {
     private final StringBuilder gathered = new StringBuilder();
     private final List<String> recognizedPages = new ArrayList<>();
     private int imageIndex;
+    private int captureTotal = 0;
+    private Uri pendingCaptureUri;
+    private File pendingCaptureFile;
+    private final List<File> capturedFiles = new ArrayList<>();
 
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -141,13 +153,71 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseImages() {
-        if (scanning) return;
+        if (scanning || pendingCaptureUri != null) return;
+        new AlertDialog.Builder(this)
+            .setTitle("Đọc CCCD bằng Google ML Kit")
+            .setItems(new String[]{"Chụp mặt trước", "Chụp cả mặt trước và mặt sau", "Chọn ảnh từ thư viện"}, (dialog, which) -> {
+                if (which == 2) openGallery();
+                else {
+                    selectedImages.clear();
+                    clearCapturedFiles();
+                    captureTotal = which == 0 ? 1 : 2;
+                    launchCapture();
+                }
+            })
+            .setNegativeButton("Hủy", (dialog, which) -> { })
+            .show();
+    }
+
+    private void openGallery() {
         Intent picker = new Intent(Intent.ACTION_GET_CONTENT);
         picker.setType("image/*");
         picker.addCategory(Intent.CATEGORY_OPENABLE);
         picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         try { startActivityForResult(Intent.createChooser(picker, "Chọn 1–2 ảnh CCCD"), REQUEST_MLKIT); }
-        catch (Exception e) { finishWith("error", "Không mở được thư viện ảnh."); }
+        catch (Exception e) { sendProgress("Không mở được thư viện ảnh."); }
+    }
+
+    private void launchCapture() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST_STILL_CAMERA_PERMISSION);
+            return;
+        }
+        try {
+            File folder = new File(getCacheDir(), "cccd_capture");
+            if (!folder.exists() && !folder.mkdirs()) throw new IOException("Không tạo được thư mục ảnh tạm");
+            pendingCaptureFile = File.createTempFile("cccd_", ".jpg", folder);
+            pendingCaptureUri = FileProvider.getUriForFile(this, getPackageName() + ".cccdfileprovider", pendingCaptureFile);
+            Intent camera = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            camera.putExtra(MediaStore.EXTRA_OUTPUT, pendingCaptureUri);
+            camera.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            camera.setClipData(ClipData.newUri(getContentResolver(), "CCCD", pendingCaptureUri));
+            startActivityForResult(camera, REQUEST_CCCD_CAPTURE);
+        } catch (Exception e) {
+            if (pendingCaptureFile != null) pendingCaptureFile.delete();
+            pendingCaptureFile = null; pendingCaptureUri = null;
+            captureTotal = 0;
+            clearCapturedFiles();
+            selectedImages.clear();
+            sendProgress("Không mở được máy ảnh. Kiểm tra ứng dụng Camera trên điện thoại.");
+        }
+    }
+
+    private void beginOCR() {
+        if (selectedImages.isEmpty()) { sendProgress("Chưa chọn hoặc chụp ảnh CCCD."); return; }
+        scanning = true;
+        scanStart = SystemClock.elapsedRealtime();
+        imageIndex = 0;
+        gathered.setLength(0);
+        recognizedPages.clear();
+        scannedQR = "";
+        sendProgress("ML Kit đang đọc ảnh ngay trên điện thoại…");
+        readNextImage();
+    }
+
+    private void clearCapturedFiles() {
+        for (File f : capturedFiles) { if (f != null) f.delete(); }
+        capturedFiles.clear();
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
@@ -165,6 +235,31 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == REQUEST_CCCD_CAPTURE) {
+            Uri capturedUri = pendingCaptureUri;
+            File capturedFile = pendingCaptureFile;
+            pendingCaptureUri = null;
+            pendingCaptureFile = null;
+            if (resultCode != RESULT_OK || capturedFile == null || !capturedFile.isFile() || capturedFile.length() == 0) {
+                if (capturedFile != null) capturedFile.delete();
+                selectedImages.clear();
+                clearCapturedFiles();
+                captureTotal = 0;
+                sendProgress("Đã hủy chụp ảnh CCCD.");
+                return;
+            }
+            selectedImages.add(capturedUri);
+            capturedFiles.add(capturedFile);
+            if (selectedImages.size() < captureTotal) {
+                new AlertDialog.Builder(this)
+                    .setTitle("Chụp mặt sau CCCD")
+                    .setMessage("Đã chụp mặt trước. Chụp mặt sau để đọc cả hai mặt cùng một thẻ.")
+                    .setPositiveButton("Chụp mặt sau", (dialog, which) -> launchCapture())
+                    .setNegativeButton("Chỉ đọc mặt trước", (dialog, which) -> { captureTotal = 0; beginOCR(); })
+                    .show();
+            } else { captureTotal = 0; beginOCR(); }
+            return;
+        }
         if (requestCode != REQUEST_MLKIT) return;
         if (resultCode != RESULT_OK || data == null) { finishWith("cancel", "Đã hủy chọn ảnh."); return; }
         selectedImages.clear();
@@ -174,9 +269,7 @@ public final class MainActivity extends Activity {
             }
         } else if (data.getData() != null) selectedImages.add(data.getData());
         if (selectedImages.isEmpty()) { finishWith("cancel", "Không có ảnh."); return; }
-        scanning = true;scanStart = SystemClock.elapsedRealtime();imageIndex = 0;gathered.setLength(0);recognizedPages.clear();scannedQR = "";
-        sendProgress("ML Kit đang đọc ảnh ngay trên điện thoại…");
-        readNextImage();
+        beginOCR();
     }
 
     // P22: Decode once, correct EXIF orientation once, reuse the same scaled bitmap for QR and OCR.
@@ -327,6 +420,7 @@ public final class MainActivity extends Activity {
     private void finishWith(String status, String message) {
         scanning = false;
         selectedImages.clear();
+        clearCapturedFiles();
         try {
             JSONObject event = new JSONObject();event.put("status", status);event.put("message", message);
             event.put("rawText", gathered.toString());event.put("qrPayload", scannedQR);
@@ -345,6 +439,14 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQUEST_STILL_CAMERA_PERMISSION) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) launchCapture();
+            else {
+                selectedImages.clear(); clearCapturedFiles(); captureTotal = 0;
+                sendProgress("Cần cho phép dùng Camera để chụp CCCD.");
+            }
+            return;
+        }
         if (requestCode == REQUEST_CAMERA && cameraRequest != null) {
             PermissionRequest req = cameraRequest;cameraRequest = null;
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED && isTrusted(req.getOrigin()))
@@ -355,6 +457,8 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed() {if (web != null && web.canGoBack()) web.goBack(); else super.onBackPressed();}
     @Override protected void onDestroy() {
         if (cameraRequest != null) cameraRequest.deny();
+        if (pendingCaptureFile != null) pendingCaptureFile.delete();
+        clearCapturedFiles();
         if (webFileCallback != null) webFileCallback.onReceiveValue(null);
         if (recognizer != null) recognizer.close();
         if (barcodeScanner != null) barcodeScanner.close();
